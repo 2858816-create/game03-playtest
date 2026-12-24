@@ -1,0 +1,420 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <title>风暴海湾：抢滩坚守</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #0d151c;
+      touch-action: none;
+      user-select: none;
+      -webkit-user-select: none;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+    #unity-container {
+      position: fixed;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+    }
+    #unity-canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      background: #0d151c;
+      touch-action: none;
+      outline: none;
+    }
+    #loading-overlay {
+      position: fixed;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      background: #0d151c;
+      color: #e6eef6;
+      z-index: 99;
+      transition: opacity 0.25s ease;
+    }
+    #loading-title {
+      font-size: 22px;
+      font-weight: 700;
+      letter-spacing: 2px;
+      color: #ffdc58;
+      margin-bottom: 16px;
+    }
+    #loading-bar-bg {
+      width: min(320px, 76vw);
+      height: 10px;
+      background: #1d2b38;
+      border-radius: 5px;
+      overflow: hidden;
+    }
+    #loading-bar-fill {
+      width: 0%;
+      height: 100%;
+      background: linear-gradient(90deg, #ff6a00, #ffd84d);
+      transition: width 0.1s linear;
+    }
+    #loading-status {
+      margin-top: 10px;
+      font-size: 13px;
+      color: #93a7ba;
+    }
+  </style>
+</head>
+<body>
+  <div id="unity-container">
+    <canvas id="unity-canvas" tabindex="-1"></canvas>
+  </div>
+  <div id="loading-overlay">
+    <div id="loading-title">风暴海湾：抢滩坚守</div>
+    <div id="loading-bar-bg"><div id="loading-bar-fill"></div></div>
+    <div id="loading-status">正在构筑风暴海湾防线... 0%</div>
+  </div>
+  <script>
+    (function () {
+      // Guard non-cancelable touch events globally so neither template nor Unity framework triggers Chrome cancelable=false warnings
+      var origPreventDefault = Event.prototype.preventDefault;
+      Event.prototype.preventDefault = function () {
+        if (this && (this.type === 'touchstart' || this.type === 'touchmove' || this.type === 'touchend') && !this.cancelable) {
+          return;
+        }
+        return origPreventDefault.apply(this, arguments);
+      };
+    })();
+  </script>
+  <script src="Build/WebGL-Release.loader.js"></script>
+  <script>
+    (function () {
+      var canvas = document.querySelector("#unity-canvas");
+      var overlay = document.querySelector("#loading-overlay");
+      var barFill = document.querySelector("#loading-bar-fill");
+      var statusEl = document.querySelector("#loading-status");
+
+      var config = {
+        dataUrl: "Build/WebGL-Release.data.unityweb",
+        frameworkUrl: "Build/WebGL-Release.framework.js.unityweb",
+        codeUrl: "Build/WebGL-Release.wasm.unityweb",
+        streamingAssetsUrl: "StreamingAssets",
+        companyName: "StormBayStudio",
+        productName: "StormBayDefense",
+        productVersion: "1.0",
+        matchWebGLToCanvasSize: true,
+        devicePixelRatio: Math.min(window.devicePixelRatio || 1, 2)
+      };
+
+      // Cache compiled programs by source and vertex attribute bindings. Unity
+      // may link in a different order on different GPUs or aspect ratios.
+      const hints = fetch("warm-programs.json")
+        .then(r => r.ok ? r.json() : []).catch(() => []);
+      async function preparePrograms(gl,compiled,sources) {
+        const ext = gl.getExtension('KHR_parallel_shader_compile');
+        if (!ext || gl.isContextLost()) return;
+        const pending = [];
+        for (const hint of await hints) {
+          if (gl.isContextLost()) return;
+          if (hint.sources.length !== 2) continue;
+          const program = gl.createProgram();
+          if (!program) break;
+          const shaders = [];
+          for (const source of hint.sources) {
+            const sh = gl.createShader(source.includes('gl_Position') ? gl.VERTEX_SHADER : gl.FRAGMENT_SHADER);
+            gl.shaderSource(sh,source);
+            gl.compileShader(sh);
+            gl.attachShader(program,sh);
+            shaders.push(sh);
+          }
+          for (const [i,name] of hint.bindings) gl.bindAttribLocation(program,i,name);
+          gl.linkProgram(program);
+          gl.flush();
+          // Keep only one request in flight. In particular, do not let
+          // Unity query state on a context with a full driver queue.
+          do {
+            await new Promise(resolve => setTimeout(resolve, 8));
+            if (gl.isContextLost()) return;
+          } while (!gl.getProgramParameter(program,ext.COMPLETION_STATUS_KHR));
+          const linked = gl.getProgramParameter(program,gl.LINK_STATUS);
+          for (let i=0; i<shaders.length; i++) {
+            const shader = shaders[i];
+            gl.detachShader(program,shader);
+            if (!linked || !gl.getShaderParameter(shader,gl.COMPILE_STATUS)) {
+              gl.deleteShader(shader);
+              continue;
+            }
+            // Shader and program have separate lifetimes in Unity. Keep the
+            // completed shader for its own COMPILE_STATUS query as well.
+            const key = hint.sources[i];
+            if (!compiled.has(key)) { compiled.set(key,[]); }
+            compiled.get(key).push(shader);
+          }
+          if (linked) pending.push({program,hint});
+          else gl.deleteProgram(program);
+        }
+        const probes = new WeakMap();
+        const source = gl.shaderSource.bind(gl);
+        const attach = gl.attachShader.bind(gl);
+        const bind = gl.bindAttribLocation.bind(gl);
+        function row(p) {
+          if (!probes.has(p)) probes.set(p,{inputs:[],bindings:[]});
+          return probes.get(p);
+        }
+        gl.shaderSource = (sh,src) => { sources.set(sh,src); return source(sh,src); };
+        gl.attachShader = (p,sh) => { row(p).inputs.push(sh); return attach(p,sh); };
+        gl.bindAttribLocation = (p,i,name) => { row(p).bindings.push([i,name]); return bind(p,i,name); };
+        return function take(p) {
+          const r = probes.get(p);
+          probes.delete(p);
+          if (!r || r.inputs.length !== 2) return;
+          const index = pending.findIndex(({hint}) =>
+            r.inputs.every((sh,i) => sources.get(sh) === hint.sources[i]) &&
+            JSON.stringify(r.bindings) === JSON.stringify(hint.bindings));
+          if (index < 0) return;
+          const [{program}] = pending.splice(index,1);
+          for (const sh of r.inputs) attach(program,sh);
+          return program;
+        };
+      }
+      // Yield during WebAssembly startup and wait asynchronously for ANGLE program completion.
+      if (WebAssembly.Suspending && WebAssembly.promising) {
+        config.instantiateWasm = function(imports, receive) {
+          const env = imports.env;
+          const mod = this;
+          let deadline = 0, busy = false, invoke, native, gl, parallel;
+          const programs = new Map();
+          const defer = () => new Promise(resolve => setTimeout(resolve, 1));
+          const pause = async () => {
+            await defer();
+            deadline = performance.now() + 7;
+          };
+          // A synchronous engine callback (constructor/input/audio) must never enter a
+          // suspending import. Use a tiny typed WebAssembly adapter per signature.
+          // (if (global.get $loading) (then (call $async ...)) (else (call $sync ...)))
+          const loading = new WebAssembly.Global({value:'i32',mutable:true}, 0);
+          let managed = false, takeProgram;
+          mod.setManagedSlice = active => {
+            performance.mark(active ? 'slice-in' : 'slice-out');
+            // From the first coroutine tick the scene owns its frame budget.
+            // Stop invoking asynchronous trampolines on every engine call.
+            if (active) { managed = true; loading.value = 0; }
+          };
+          const adapters = new Map();
+          function dual(signature,sync,asyncFn) {
+            const type={v:64,i:127,f:125,d:124};
+            const result=type[signature[0]], params=[...signature.slice(1)].map(c=>type[c]);
+            if (!adapters.has(signature)) {
+              const vec = xs => [xs.length,...xs];
+              const section = (id,...bytes) => [id,...vec(bytes)];
+              const call = index => [...params.flatMap((_,i)=>[32,i]),16,index];
+              const body = [0,35,0,4,result,...call(1),5,...call(0),11,11];
+              const adapter = new Uint8Array([0,97,115,109,1,0,0,0,
+                ...section(1,1,96,...vec(params),...vec(result===64?[]:[result])),
+                ...section(2,3,1,109,1,115,0,0,1,109,1,97,0,0,1,109,1,103,3,127,1),
+                ...section(3,1,0),...section(7,1,1,102,0,2),...section(10,1,...vec(body))]);
+              adapters.set(signature,new WebAssembly.Module(adapter));
+            }
+            return new WebAssembly.Instance(adapters.get(signature),{m:{
+              s:sync,a:new WebAssembly.Suspending(asyncFn),g:loading
+            }}).exports.f;
+          }
+          // WebGL2 SAMPLES is not a valid query for signed normalized formats
+          // in ANGLE, even with EXT_render_snorm. They have no WebGL MSAA modes.
+          const formats = new Set([0x8f94,0x8f95,0x8f97,0x8f98,0x8f99,0x8f9b]);
+          const sampleCounts = env.glGetInternalformativ;
+          if (sampleCounts) env.glGetInternalformativ = (target,format,param,size,ptr) => {
+            if (target === 0x8d41 && param === 0x80a9 && formats.has(format) && size > 0 && ptr) {
+              console.info('WebGL2 does not expose MSAA counts for SNORM format 0x' + format.toString(16));
+              mod.HEAP32.fill(0,ptr >>> 2,(ptr >>> 2)+size);
+              return;
+            }
+            return sampleCounts(target,format,param,size,ptr);
+          };
+          const compiled = new Map(), adopted = new Set(), sources = new WeakMap();
+          const noteSource = (sh,src) => sources.set(sh,src);
+          const shaderSource = env.glShaderSource, compileShader = env.glCompileShader;
+          env.glShaderSource = (id,...args) => {
+            adopted.delete(id);
+            if (!gl || !mod.adoptShader || !compiled.size) return shaderSource(id,...args);
+            const send = gl.shaderSource;
+            gl.shaderSource = (requested,src) => {
+              const matches = compiled.get(src);
+              if (!matches?.length) return send(requested,src);
+              const cached = matches.pop();
+              if (!matches.length) compiled.delete(src);
+              // Record the source against the shader object used at link time.
+              mod.adoptShader(id,requested,cached);
+              adopted.add(id);
+              noteSource(cached,src);
+            };
+            try { return shaderSource(id,...args); } finally { gl.shaderSource = send; }
+          };
+          env.glCompileShader = id => {
+            if (!adopted.delete(id)) return compileShader(id);
+          };
+          const guard = (sig,fn) => dual(sig,fn,function(...args) {
+            if (!busy || window.__stormBayReadyForStart || performance.now() < deadline) return fn(...args);
+            return pause().then(() => fn(...args));
+          });
+          for (const name of ['emscripten_get_now','emscripten_memcpy_big','glTexImage2D','glBufferData','glBufferSubData','glDrawElements','glDrawArrays','glCompileShader','glShaderSource','glTexSubImage2D','glCompressedTexImage2D']) {
+            const counts = {emscripten_memcpy_big:3,glTexImage2D:9,glBufferData:4,glBufferSubData:4,glDrawElements:4,glDrawArrays:3,glCompileShader:1,glShaderSource:4,glTexSubImage2D:9,glCompressedTexImage2D:8};
+            if (env[name]) env[name] = guard(name === 'emscripten_get_now' ? 'd' : 'v'+'i'.repeat(counts[name]),env[name]);
+          }
+          const createContext = env.emscripten_webgl_create_context;
+          env.emscripten_webgl_create_context = dual('iii',createContext,async (...args) => {
+            const handle = createContext(...args);
+            if (handle && !gl) {
+              gl = canvas.getContext('webgl2');
+              if (gl) {
+                parallel = gl.getExtension('KHR_parallel_shader_compile');
+                takeProgram = await preparePrograms(gl,compiled,sources);
+                await pause();
+              }
+            }
+            return handle;
+          });
+          const link = env.glLinkProgram, query = env.glGetProgramiv;
+          env.glLinkProgram = id => {
+            if (!gl) return link(id);
+            const old = gl.linkProgram;
+            let cached, requested;
+            gl.linkProgram = function(program) {
+              requested = program;
+              if (takeProgram && mod.adoptProgram) cached = takeProgram(program);
+              if (cached) return;
+              if (!managed) programs.set(id,program);
+              return old.call(this,program);
+            };
+            // Link also initializes Emscripten's uniform bookkeeping. Transfer
+            // that data and the original shader attachments to the ready object.
+            try { link(id); } finally { gl.linkProgram = old; }
+            if (cached) mod.adoptProgram(id,requested,cached);
+          };
+          env.glGetProgramiv = dual('viii',query,(id,...args) => {
+            const p = programs.get(id);
+            if (!p || !parallel || !busy || window.__stormBayReadyForStart) return query(id,...args);
+            programs.delete(id);
+            return (async () => {
+              while (!gl.isContextLost() && !gl.getProgramParameter(p,parallel.COMPLETION_STATUS_KHR)) await new Promise(resolve => setTimeout(resolve, 4));
+              if (performance.now() >= deadline) await pause();
+              return query(id,...args);
+            })();
+          });
+          const trampolines = new Map();
+          for (const name of Object.keys(env).filter(n => n.startsWith('invoke_'))) {
+            const original = env[name];
+            const target = 'dynCall_' + name.slice(7);
+            const sig = name.slice(7);
+            const sig32 = sig[0].replace('j','i') + 'i' + sig.slice(1).replaceAll('j','ii');
+            env[name] = dual(sig32, original,(...args) => {
+              if (!busy || window.__stormBayReadyForStart) return original(...args);
+              if (!trampolines.has(target)) trampolines.set(target, WebAssembly.promising(native[target]));
+              const sp = native.stackSave();
+              const invokeTarget = () => trampolines.get(target)(...args);
+              const result = performance.now() >= deadline ? pause().then(invokeTarget) : invokeTarget();
+              return result.catch(e => {
+                native.stackRestore(sp);
+                if (typeof e !== 'number') throw e;
+                native.setThrew(1,0);
+              });
+            });
+          }
+          // Unity registers a background timer as well as its animation loop.
+          // JSPI can suspend a frame across that timer. Serialize the two, just
+          // as they would be serialized by the browser during a synchronous frame.
+          const timerCallbacks = new Set(), pendingTimers = new Map();
+          const setIntervalWasm = env.emscripten_set_interval;
+          env.emscripten_set_interval = (cb, ms, data) => {
+            timerCallbacks.add(cb);
+            return setIntervalWasm(cb, ms, data);
+          };
+          function endFrame() {
+            busy = false;
+            loading.value = 0;
+            for (const args of pendingTimers.values()) syncTimer(...args);
+            pendingTimers.clear();
+          }
+          let syncTimer;
+          let loop;
+          const register = env.JS_SetMainLoop;
+          env.JS_SetMainLoop = (cb,...a) => { loop = cb; return register(cb,...a); };
+          const callback = env.JS_CallAsLongAsNoExceptionsSeen;
+          env.JS_CallAsLongAsNoExceptionsSeen = dual('vi',callback,cb =>
+            busy && !window.__stormBayReadyForStart ? invoke(cb) : callback(cb));
+          function run(fn, args) {
+            busy = true; loading.value = 1;
+            deadline = performance.now() + 7;
+            fn(...args).catch(e => { if (e !== 'unwind') throw e; }).finally(endFrame);
+          }
+          WebAssembly.instantiate(mod.wasmBinary,imports).then(({instance,module}) => {
+            native = instance.exports;
+            invoke = WebAssembly.promising(native.dynCall_v);
+            const main = WebAssembly.promising(native.__main_argc_argv);
+            // A JS-to-wasm re-entry while a coroutine is pending is synchronous.
+            const sync = {};
+            for (const [name,fn] of Object.entries(native)) {
+              sync[name] = typeof fn !== 'function' ? fn : function(...args) {
+                // The first managed slice disables suspension before the outer
+                // startup frame finishes. URP creation can re-enter here thousands
+                // of times in that frame. Leave an already synchronous call alone.
+                if (!busy || managed || !loading.value) return fn(...args);
+                loading.value = 0;
+                try { return fn(...args); } finally { if (!managed) loading.value = 1; }
+              };
+            }
+            syncTimer = sync.dynCall_vi;
+            const exports = {...sync,
+              dynCall_vi(...args) {
+                if (busy && timerCallbacks.has(args[0])) {
+                  pendingTimers.set(args[0], args);
+                  return;
+                }
+                return syncTimer(...args);
+              },
+              __main_argc_argv(...args) { run(main,args); throw 'unwind'; },
+              dynCall_v(...args) {
+                if (args[0] !== loop || (managed && !busy)) return sync.dynCall_v(...args);
+                if (!busy) run(invoke,args);
+              }
+            };
+            receive({exports},module);
+          });
+          return {};
+        };
+      }
+
+      createUnityInstance(canvas, config, function (progress) {
+        var pct = Math.round(progress * 100);
+        barFill.style.width = pct + "%";
+        statusEl.textContent = "正在构筑风暴海湾防线... " + pct + "%";
+      }).then(function (unityInstance) {
+        window.__unityInstance = unityInstance;
+        window.__unitySendMessage = function (go, method, arg) {
+          unityInstance.SendMessage(go, method, arg === undefined ? "" : String(arg));
+        };
+        function reveal() {
+          if (!window.__stormBayReadyForStart) {
+            statusEl.textContent = "正在预热战场…";
+            requestAnimationFrame(reveal);
+            return;
+          }
+          overlay.style.pointerEvents = "none";
+          overlay.addEventListener("transitionend", () => { overlay.style.display = "none"; }, {once:true});
+          overlay.style.opacity = "0";
+        }
+        reveal();
+
+      }).catch(function (err) {
+        statusEl.textContent = "加载失败: " + err;
+        console.error(err);
+      });
+    })();
+  </script>
+</body>
+</html>
